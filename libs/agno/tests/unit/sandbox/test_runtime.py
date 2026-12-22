@@ -1379,3 +1379,271 @@ def test_the_report_after_a_turn_is_outside_the_turns_time_limit(dispatch, tmp_p
     result = runtime._poll(root, "e", 0)["result"]
     assert calls and result["type"] == "execution_finished"
     assert result["repositories"] == [{"path": str(tmp_path / "workspace" / "app"), "commit": "a" * 40}]
+
+
+# ---------------------------------------------------------------------------
+# Pre-warmed detached standby worker
+# ---------------------------------------------------------------------------
+
+
+class _FakePipe:
+    def __init__(self, *, fail_write: bool = False):
+        self.data = b""
+        self.closed = False
+        self.fail_write = fail_write
+
+    def write(self, data: bytes) -> int:
+        if self.fail_write:
+            raise BrokenPipeError("standby exited")
+        self.data += data
+        return len(data)
+
+    def flush(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeStdout:
+    def __init__(self, payload: bytes = b"READY\n", gate: "threading.Event | None" = None):
+        self._payload = payload
+        self._gate = gate
+        self.closed = False
+
+    def readline(self) -> bytes:
+        if self._gate is not None:
+            self._gate.wait(timeout=5)
+        return self._payload
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeStandbyProc:
+    def __init__(
+        self,
+        *,
+        ready_payload: bytes = b"READY\n",
+        gate: "threading.Event | None" = None,
+        returncode: "int | None" = None,
+        fail_write: bool = False,
+    ):
+        self.stdin = _FakePipe(fail_write=fail_write)
+        self.stdout = _FakeStdout(ready_payload, gate=gate)
+        self.returncode = returncode
+
+    def poll(self):
+        return self.returncode
+
+
+def _wait_until(predicate, timeout: float = 2.0) -> None:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    assert predicate()
+
+
+def test_standby_worker_strips_runtime_token_and_uses_detached_session(monkeypatch):
+    spawned = []
+    monkeypatch.setenv("AGNO_SANDBOX_RUNTIME_TOKEN", "secret")
+    monkeypatch.setenv("AGNO_SANDBOX_OTHER", "kept")
+
+    def popen(args, **kwargs):
+        proc = _FakeStandbyProc()
+        spawned.append((args, kwargs, proc))
+        return proc
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", popen)
+    pool = runtime._StandbyWorker()
+    pool.start()
+    try:
+        _wait_until(lambda: pool._ready)
+        [(args, kwargs, _)] = spawned
+        assert args[-2:] == ["agno.sandbox.runtime", "standby"]
+        assert kwargs["start_new_session"] is True
+        assert "AGNO_SANDBOX_RUNTIME_TOKEN" not in kwargs["env"]
+        assert kwargs["env"]["AGNO_SANDBOX_OTHER"] == "kept"
+    finally:
+        pool.close()
+
+
+def test_standby_worker_handoff_runs_without_cold_spawn_and_replenishes(tmp_path, monkeypatch, request_data):
+    monkeypatch.setattr(runtime, "_process_start", lambda pid: "start")
+    standby_procs = []
+    cold_calls = []
+
+    def popen(args, **kwargs):
+        if args[-1] == "standby":
+            proc = _FakeStandbyProc()
+            standby_procs.append(proc)
+            return proc
+        cold_calls.append((args, kwargs))
+        return None
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", popen)
+    pool = runtime._StandbyWorker()
+    pool.start()
+    try:
+        _wait_until(lambda: pool._ready)
+        assert len(standby_procs) == 1
+
+        result = runtime._start(tmp_path, request_data, standby=pool)
+        assert result["accepted"] is True
+        assert cold_calls == [], "a ready standby worker must handle the turn without a cold worker spawn"
+
+        expected_dir = runtime._job(tmp_path, request_data["execution_id"])
+        assert standby_procs[0].stdin.data == (str(expected_dir) + "\n").encode()
+        assert standby_procs[0].stdin.closed is True, "closing stdin detaches the worker from the server"
+
+        # A replacement standby is spawned immediately for the next turn.
+        _wait_until(lambda: len(standby_procs) == 2 and pool._ready)
+    finally:
+        pool.close()
+        assert standby_procs[-1].stdin.closed is True, "closing the pool signals idle standby via EOF"
+
+
+def test_standby_worker_falls_back_when_warming_dead_or_broken_pipe(tmp_path, monkeypatch, request_data):
+    monkeypatch.setattr(runtime, "_process_start", lambda pid: "start")
+    gate = threading.Event()
+    standby_plan = [
+        _FakeStandbyProc(gate=gate),  # 1: still warming when first /start arrives
+        _FakeStandbyProc(returncode=1),  # 2: died before second /start
+        _FakeStandbyProc(fail_write=True),  # 3: pipe breaks during handoff
+        _FakeStandbyProc(),  # 4: replacement
+    ]
+    cold_calls = []
+
+    def popen(args, **kwargs):
+        if args[-1] == "standby":
+            return standby_plan.pop(0)
+        cold_calls.append((args, kwargs))
+        return None
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", popen)
+    pool = runtime._StandbyWorker()
+    pool.start()
+    try:
+        # 1. Standby still warming -> falls back immediately without blocking.
+        runtime._start(tmp_path, {**request_data, "execution_id": "e1"}, standby=pool)
+        assert len(cold_calls) == 1
+        gate.set()
+        _wait_until(lambda: pool._ready)
+
+        # 2. Simulate standby exiting before dispatch -> falls back and replenishes.
+        pool._proc.returncode = 1
+        runtime._start(tmp_path, {**request_data, "execution_id": "e2"}, standby=pool)
+        assert len(cold_calls) == 2
+        # Replenishment picked proc #2 (dead), which retries on next dispatch -> force #3 ready.
+        _wait_until(lambda: pool._proc is None)
+        pool.start()
+        _wait_until(lambda: pool._ready)
+
+        # 3. BrokenPipeError during write -> falls back to cold worker.
+        runtime._start(tmp_path, {**request_data, "execution_id": "e3"}, standby=pool)
+        assert len(cold_calls) == 3
+    finally:
+        pool.close()
+
+
+def test_standby_entrypoint_prewarms_signals_ready_and_exits_cleanly_on_eof(monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    prewarmed = []
+    ran = []
+    out = io.BytesIO()
+    monkeypatch.setattr(runtime, "_prewarm_imports", lambda: prewarmed.append(True))
+    monkeypatch.setattr(runtime, "_worker", lambda path: ran.append(path))
+    monkeypatch.setattr(runtime.sys, "stdout", SimpleNamespace(buffer=out))
+    monkeypatch.setattr(runtime.sys, "stdin", SimpleNamespace(buffer=io.BytesIO(b"")))
+
+    runtime._standby()
+    assert prewarmed == [True]
+    assert out.getvalue() == b"READY\n"
+    assert ran == []
+
+
+def test_standby_entrypoint_dispatches_received_directory(tmp_path, monkeypatch):
+    import io
+    from types import SimpleNamespace
+
+    detached = []
+    ran = []
+    out = io.BytesIO()
+    job_dir = tmp_path / "jobs" / "abc"
+    monkeypatch.setattr(runtime, "_prewarm_imports", lambda: None)
+    monkeypatch.setattr(runtime, "_detach_stdio", lambda: detached.append(True))
+    monkeypatch.setattr(runtime, "_worker", lambda path: ran.append(path))
+    monkeypatch.setattr(runtime.sys, "stdout", SimpleNamespace(buffer=out))
+    monkeypatch.setattr(runtime.sys, "stdin", SimpleNamespace(buffer=io.BytesIO((str(job_dir) + "\n").encode())))
+
+    runtime._standby()
+    assert out.getvalue() == b"READY\n"
+    assert detached == [True]
+    assert ran == [job_dir]
+
+
+def test_server_closes_standby_pool_on_server_close(tmp_path, monkeypatch):
+    closed = []
+
+    class Pool:
+        def dispatch(self, directory):
+            return False
+
+        def close(self):
+            closed.append(True)
+
+    server = runtime._serve(tmp_path, 0, standby=Pool())
+    server.server_close()
+    assert closed == [True]
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/stat"), reason="Requires Linux /proc process identity tracking")
+def test_standby_worker_real_subprocess_survives_server_close(tmp_path, monkeypatch, request_data):
+    """End-to-end Linux check: a real standby child runs a fixture turn and completes even if
+    the HTTP server shuts down while the turn is still in flight."""
+    import httpx
+
+    monkeypatch.setenv("AGNO_SANDBOX_WORKSPACE", str(tmp_path / "workspace"))
+    monkeypatch.setenv("AGNO_SANDBOX_RUNTIME_TOKEN", "top-secret")
+    token = runtime._take_token()
+    pool = runtime._StandbyWorker()
+    pool.start()
+    server = runtime._serve(tmp_path, 0, token, standby=pool)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        _wait_until(lambda: pool._ready, timeout=15.0)
+        standby_pid = pool._proc.pid
+        # Verify the standby child never received the runtime token in its environment.
+        from pathlib import Path
+
+        proc_env = Path(f"/proc/{standby_pid}/environ").read_bytes()
+        assert b"AGNO_SANDBOX_RUNTIME_TOKEN" not in proc_env
+
+        headers = {"Authorization": f"Bearer {token}"}
+        req = {**request_data, "config": {"delay": 0.4}, "execution_timeout": 10}
+        resp = httpx.post(url + "/start", json=req, headers=headers, timeout=5)
+        assert resp.status_code == 200 and resp.json()["accepted"] is True
+
+        # Wait until the standby child has taken ownership of the job and recorded its PID.
+        directory = runtime._job(tmp_path, req["execution_id"])
+        _wait_until(
+            lambda: json.loads((directory / "status.json").read_bytes()).get("pid") == standby_pid,
+            timeout=5.0,
+        )
+    finally:
+        # Shut down the server mid-turn; the detached standby worker must finish anyway.
+        server.shutdown()
+        server.server_close()
+
+    _wait_until(lambda: (directory / "result.json").exists(), timeout=10.0)
+    result = runtime._poll(tmp_path, req["execution_id"], 0)["result"]
+    assert result["type"] == "execution_finished"
+    assert result["run"]["content"] == "hello"

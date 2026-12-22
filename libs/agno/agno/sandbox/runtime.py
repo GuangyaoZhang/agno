@@ -10,16 +10,18 @@ import argparse
 import asyncio
 import fcntl
 import hashlib
+import importlib
 import json
 import math
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager, suppress
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 from agno.sandbox.base import SandboxError
 from agno.sandbox.protocol import NATIVE_SESSION_KEYS
@@ -34,6 +36,15 @@ _MAX_FRAME = 256 * 1024
 _MAX_RESULT = 1024 * 1024
 _MAX_JOURNAL = 16 * 1024 * 1024
 _TERMINAL_EVENTS = {"RunCompleted", "RunError", "RunCancelled"}
+_STANDBY_ENV = "AGNO_SANDBOX_STANDBY"
+_STANDBY_READY = b"READY\n"
+_PREWARM_MODULES = (
+    "agno.db.sqlite",
+    "agno.agents.codex",
+    "openai_codex",
+    "agno.agents.claude",
+    "claude_agent_sdk",
+)
 
 
 def _encode(value: Any) -> bytes:
@@ -156,7 +167,7 @@ def _with_memory_note(error: str, before: Optional[Dict[str, int]]) -> str:
     return f"{error.rstrip('. ')}. {note}" if note else error
 
 
-def _start(root: Path, request: Dict[str, Any]) -> Dict[str, Any]:
+def _start(root: Path, request: Dict[str, Any], standby: Optional["_StandbyWorker"] = None) -> Dict[str, Any]:
     _validate(request)
     if _process_start(os.getpid()) is None:
         raise SandboxError("Sandbox runtime requires Linux process identity tracking")
@@ -178,15 +189,16 @@ def _start(root: Path, request: Dict[str, Any]) -> Dict[str, Any]:
         _atomic(directory / "request.json", payload)
         _atomic(directory / "status.json", _encode({"phase": "starting", "created_at": time.time()}))
         try:
-            subprocess.Popen(
-                [sys.executable, "-I", "-m", "agno.sandbox.runtime", "worker", str(directory)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-                close_fds=True,
-                env=_worker_env(),
-            )
+            if standby is None or not standby.dispatch(directory):
+                subprocess.Popen(
+                    [sys.executable, "-I", "-m", "agno.sandbox.runtime", "worker", str(directory)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                    env=_worker_env(),
+                )
         except Exception as error:
             _atomic(directory / "result.json", _encode({"type": "execution_error", "error": str(error)}))
             raise
@@ -196,6 +208,164 @@ def _start(root: Path, request: Dict[str, Any]) -> Dict[str, Any]:
 def _worker_env() -> Dict[str, str]:
     """The worker's environment: everything the container has, minus the control token."""
     return {key: value for key, value in os.environ.items() if key != _TOKEN_ENV}
+
+
+def _prewarm_imports() -> None:
+    """Preload heavy modules shared by sandboxed turns while the standby worker is idle."""
+    for module in _PREWARM_MODULES:
+        with suppress(Exception):
+            importlib.import_module(module)
+
+
+def _detach_stdio() -> None:
+    """Redirect standard streams to /dev/null once a standby worker takes ownership of a turn."""
+    with suppress(OSError):
+        devnull = os.open(os.devnull, os.O_RDWR)
+        try:
+            for fd in (0, 1, 2):
+                os.dup2(devnull, fd)
+        finally:
+            if devnull > 2:
+                os.close(devnull)
+
+
+def _standby() -> None:
+    """Wait for one job directory on stdin with runtime and SDK modules preloaded, then
+    execute the turn with the exact same ``_worker`` flow as a freshly spawned worker.
+
+    An EOF before a job arrives (for example, when the HTTP server stops or restarts)
+    ends the standby process cleanly without touching any session state.
+    """
+    _prewarm_imports()
+    try:
+        sys.stdout.buffer.write(_STANDBY_READY)
+        sys.stdout.buffer.flush()
+        line = sys.stdin.buffer.readline()
+    except OSError:
+        return
+    directory = line.decode(errors="strict").strip()
+    if not directory:
+        return
+    _detach_stdio()
+    _worker(Path(directory))
+
+
+class _StandbyWorker:
+    """Keeps one detached, pre-warmed worker child ready for the next ``/start`` request.
+
+    The standby runs with ``start_new_session=True`` and ``_worker_env()`` (without the
+    runtime control token). Once a job directory is handed over on stdin and the pipe is
+    closed, the child is fully detached from the server and survives a server restart just
+    like a cold worker. If no standby is ready yet or the handoff fails, callers fall back
+    immediately to spawning a fresh worker without waiting.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._ready = False
+        self._closed = False
+        self._dispatched: List[subprocess.Popen[bytes]] = []
+
+    def start(self) -> None:
+        with self._lock:
+            if not self._closed and self._proc is None:
+                self._spawn_locked()
+
+    def _reap_locked(self) -> None:
+        self._dispatched = [proc for proc in self._dispatched if proc.poll() is None]
+
+    def _retire_idle_locked(self, proc: subprocess.Popen[bytes]) -> None:
+        if proc.stdin is not None:
+            with suppress(OSError):
+                proc.stdin.close()
+        if proc.stdout is not None:
+            with suppress(OSError):
+                proc.stdout.close()
+        self._dispatched.append(proc)
+        self._reap_locked()
+
+    def _spawn_locked(self) -> None:
+        self._reap_locked()
+        if self._closed:
+            return
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", "-m", "agno.sandbox.runtime", "standby"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+                env=_worker_env(),
+            )
+        except OSError:
+            return
+        if proc is None or proc.stdin is None or proc.stdout is None:
+            return
+        self._proc = proc
+        self._ready = False
+        threading.Thread(target=self._wait_ready, args=(proc,), daemon=True).start()
+
+    def _wait_ready(self, proc: subprocess.Popen[bytes]) -> None:
+        ready = False
+        try:
+            if proc.stdout is not None:
+                ready = proc.stdout.readline() == _STANDBY_READY
+                proc.stdout.close()
+        except OSError:
+            ready = False
+        with self._lock:
+            if self._proc is not proc:
+                return
+            if ready and not self._closed and proc.poll() is None:
+                self._ready = True
+            else:
+                self._proc = None
+                self._ready = False
+                self._retire_idle_locked(proc)
+
+    def dispatch(self, directory: Path) -> bool:
+        path_text = str(directory)
+        if "\n" in path_text or "\r" in path_text:
+            return False
+        with self._lock:
+            self._reap_locked()
+            proc = self._proc
+            if self._closed or proc is None or not self._ready or proc.poll() is not None:
+                if proc is not None and proc.poll() is not None:
+                    self._proc = None
+                    self._ready = False
+                    self._retire_idle_locked(proc)
+                if not self._closed and self._proc is None:
+                    self._spawn_locked()
+                return False
+            self._proc = None
+            self._ready = False
+        handed_off = False
+        try:
+            if proc.stdin is not None:
+                proc.stdin.write((path_text + "\n").encode())
+                proc.stdin.flush()
+                proc.stdin.close()
+                handed_off = True
+        except OSError:
+            handed_off = False
+        with self._lock:
+            self._dispatched.append(proc)
+            self._reap_locked()
+            if not self._closed and self._proc is None:
+                self._spawn_locked()
+        return handed_off
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            proc = self._proc
+            self._proc = None
+            self._ready = False
+            if proc is not None:
+                self._retire_idle_locked(proc)
 
 
 # An oversize event's text is never cut below this many characters. Run, session and agent ids
@@ -715,12 +885,14 @@ def _resolve(root: Path, request: Dict[str, Any]) -> Dict[str, Any]:
         return {"version": _VERSION, "execution_id": request["execution_id"], "accepted": True}
 
 
-def _dispatch(root: Path, operation: str, request: Dict[str, Any]) -> Dict[str, Any]:
+def _dispatch(
+    root: Path, operation: str, request: Dict[str, Any], standby: Optional[_StandbyWorker] = None
+) -> Dict[str, Any]:
     if operation == "capabilities":
         return _capabilities(request)
     if operation == "resolve":
         return _resolve(root, request)
-    return _start(root, request) if operation == "start" else _poll_wait(root, request)
+    return _start(root, request, standby=standby) if operation == "start" else _poll_wait(root, request)
 
 
 def _poll(root: Path, execution_id: str, cursor: int) -> Dict[str, Any]:
@@ -798,7 +970,7 @@ def _poll_wait(root: Path, request: Dict[str, Any]) -> Dict[str, Any]:
         time.sleep(0.05)
 
 
-def _serve(root: Path, port: int, token: Optional[str] = None) -> Any:
+def _serve(root: Path, port: int, token: Optional[str] = None, *, standby: Optional[_StandbyWorker] = None) -> Any:
     """The runtime as a small HTTP server, run as the container's entrypoint.
 
     POST /start and POST /poll take the same JSON as the stdin operations and return
@@ -865,7 +1037,7 @@ def _serve(root: Path, port: int, token: Optional[str] = None) -> Any:
                 request = json.loads(self.rfile.read(length))
                 if not isinstance(request, dict):
                     raise ValueError("Runtime request must be a JSON object")
-                result = _dispatch(root, self.path.lstrip("/"), request)
+                result = _dispatch(root, self.path.lstrip("/"), request, standby=standby)
             except (ValueError, KeyError, TypeError) as error:
                 self._reply(400, {"error": str(error) or type(error).__name__})
             except SandboxError as error:
@@ -886,6 +1058,11 @@ def _serve(root: Path, port: int, token: Optional[str] = None) -> Any:
             socketserver.TCPServer.server_bind(self)
             self.server_name = "sandbox-runtime"
             self.server_port = self.server_address[1]
+
+        def server_close(self) -> None:
+            if standby is not None:
+                standby.close()
+            super().server_close()
 
     return Server(("0.0.0.0", port), Handler)
 
@@ -956,7 +1133,7 @@ def _take_token(from_stdin: bool = False) -> Optional[str]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sandbox runtime protocol")
     parser.add_argument(
-        "operation", choices=("start", "poll", "resolve", "capabilities", "worker", "serve", "supervise")
+        "operation", choices=("start", "poll", "resolve", "capabilities", "worker", "standby", "serve", "supervise")
     )
     parser.add_argument("directory", nargs="?")
     parser.add_argument("--port", type=int, default=int(os.environ.get("AGNO_SANDBOX_RUNTIME_PORT", "8765")))
@@ -966,11 +1143,23 @@ def main() -> None:
     if args.operation == "worker":
         _worker(Path(args.directory))
         return
+    if args.operation == "standby":
+        _standby()
+        return
     if args.operation == "supervise":
         _supervise(args.port)
         return
     if args.operation == "serve":
-        _serve(root, args.port, _take_token(from_stdin=args.token_stdin)).serve_forever()
+        token = _take_token(from_stdin=args.token_stdin)
+        use_standby = os.environ.get(_STANDBY_ENV, "1").lower() not in ("0", "false", "no")
+        pool = _StandbyWorker() if use_standby else None
+        if pool is not None:
+            pool.start()
+        server = _serve(root, args.port, token, standby=pool)
+        try:
+            server.serve_forever()
+        finally:
+            server.server_close()
         return
     request = json.loads(sys.stdin.buffer.read(_MAX_REQUEST + 1))
     result = _dispatch(root, args.operation, request)
