@@ -14,6 +14,7 @@ import importlib
 import json
 import math
 import os
+import select
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,8 @@ _MAX_JOURNAL = 16 * 1024 * 1024
 _TERMINAL_EVENTS = {"RunCompleted", "RunError", "RunCancelled"}
 _STANDBY_ENV = "AGNO_SANDBOX_STANDBY"
 _STANDBY_READY = b"READY\n"
+_STANDBY_ACK = b"ACK\n"
+_STANDBY_ACK_TIMEOUT = 1.0
 _PREWARM_MODULES = (
     "agno.db.sqlite",
     "agno.agents.codex",
@@ -230,11 +233,13 @@ def _detach_stdio() -> None:
 
 
 def _standby() -> None:
-    """Wait for one job directory on stdin with runtime and SDK modules preloaded, then
-    execute the turn with the exact same ``_worker`` flow as a freshly spawned worker.
+    """Wait for one job directory on stdin with runtime and SDK modules preloaded, acknowledge
+    ownership, then execute that single turn with ``_worker`` and exit.
 
-    An EOF before a job arrives (for example, when the HTTP server stops or restarts)
-    ends the standby process cleanly without touching any session state.
+    Single-use by design: once the turn finishes the process exits so no module-level state,
+    ``cwd`` or environment mutation carries into the next turn. An EOF before a job arrives
+    (for example, when the HTTP server stops or restarts) ends the standby process cleanly
+    without touching any session state.
     """
     _prewarm_imports()
     try:
@@ -246,23 +251,46 @@ def _standby() -> None:
     directory = line.decode(errors="strict").strip()
     if not directory:
         return
+    try:
+        sys.stdout.buffer.write(_STANDBY_ACK)
+        sys.stdout.buffer.flush()
+    except OSError:
+        return
     _detach_stdio()
     _worker(Path(directory))
 
 
-class _StandbyWorker:
-    """Keeps one detached, pre-warmed worker child ready for the next ``/start`` request.
+def _read_ack(stream: Any) -> bool:
+    """Wait briefly for the standby worker to acknowledge job ownership before detaching."""
+    try:
+        fileno = getattr(stream, "fileno", None)
+        if callable(fileno):
+            readable, _, _ = select.select([stream], [], [], _STANDBY_ACK_TIMEOUT)
+            if not readable:
+                return False
+        return stream.readline() == _STANDBY_ACK
+    except (OSError, ValueError):
+        return False
 
-    The standby runs with ``start_new_session=True`` and ``_worker_env()`` (without the
-    runtime control token). Once a job directory is handed over on stdin and the pipe is
-    closed, the child is fully detached from the server and survives a server restart just
-    like a cold worker. If no standby is ready yet or the handoff fails, callers fall back
-    immediately to spawning a fresh worker without waiting.
+
+class _StandbyWorker:
+    """Keeps one detached, pre-warmed, single-use worker child ready for the next ``/start``.
+
+    Lifecycle contract:
+    - **Single-use:** each standby executes at most one turn and exits; a fresh replacement
+      is spawned immediately on handoff so warming overlaps model inference.
+    - **Env snapshot:** inherits the container environment via ``_worker_env()`` (without
+      ``_TOKEN_ENV``) at spawn time; per-turn configuration travels in ``request.json``.
+    - **Pause-safe liveness:** no wall-clock expiry is applied to idle standby age (since a
+      warm container may stay paused for ``warm_computer_seconds``). At handoff, liveness is
+      verified via ``poll()``, ``_process_start(pid)`` identity matching, and a synchronous
+      ``ACK`` before detaching; any failure falls back immediately to cold ``Popen``.
     """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen[bytes]] = None
+        self._proc_start: Optional[str] = None
         self._ready = False
         self._closed = False
         self._dispatched: List[subprocess.Popen[bytes]] = []
@@ -304,6 +332,7 @@ class _StandbyWorker:
         if proc is None or proc.stdin is None or proc.stdout is None:
             return
         self._proc = proc
+        self._proc_start = None
         self._ready = False
         threading.Thread(target=self._wait_ready, args=(proc,), daemon=True).start()
 
@@ -312,16 +341,18 @@ class _StandbyWorker:
         try:
             if proc.stdout is not None:
                 ready = proc.stdout.readline() == _STANDBY_READY
-                proc.stdout.close()
         except OSError:
             ready = False
         with self._lock:
             if self._proc is not proc:
                 return
             if ready and not self._closed and proc.poll() is None:
+                pid = getattr(proc, "pid", None)
+                self._proc_start = _process_start(pid) if isinstance(pid, int) else None
                 self._ready = True
             else:
                 self._proc = None
+                self._proc_start = None
                 self._ready = False
                 self._retire_idle_locked(proc)
 
@@ -332,25 +363,39 @@ class _StandbyWorker:
         with self._lock:
             self._reap_locked()
             proc = self._proc
-            if self._closed or proc is None or not self._ready or proc.poll() is not None:
-                if proc is not None and proc.poll() is not None:
+            alive = proc is not None and proc.poll() is None
+            if alive and proc is not None and self._proc_start is not None:
+                pid = getattr(proc, "pid", None)
+                if isinstance(pid, int):
+                    alive = _process_start(pid) == self._proc_start
+            if self._closed or proc is None or not self._ready or not alive:
+                if proc is not None and not alive:
                     self._proc = None
+                    self._proc_start = None
                     self._ready = False
                     self._retire_idle_locked(proc)
                 if not self._closed and self._proc is None:
                     self._spawn_locked()
                 return False
             self._proc = None
+            self._proc_start = None
             self._ready = False
         handed_off = False
         try:
-            if proc.stdin is not None:
+            if proc.stdin is not None and proc.stdout is not None:
                 proc.stdin.write((path_text + "\n").encode())
                 proc.stdin.flush()
                 proc.stdin.close()
-                handed_off = True
+                handed_off = _read_ack(proc.stdout)
         except OSError:
             handed_off = False
+        finally:
+            if proc.stdin is not None:
+                with suppress(OSError):
+                    proc.stdin.close()
+            if proc.stdout is not None:
+                with suppress(OSError):
+                    proc.stdout.close()
         with self._lock:
             self._dispatched.append(proc)
             self._reap_locked()
@@ -363,6 +408,7 @@ class _StandbyWorker:
             self._closed = True
             proc = self._proc
             self._proc = None
+            self._proc_start = None
             self._ready = False
             if proc is not None:
                 self._retire_idle_locked(proc)

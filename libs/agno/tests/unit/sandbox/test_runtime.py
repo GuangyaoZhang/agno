@@ -1406,15 +1406,20 @@ class _FakePipe:
 
 
 class _FakeStdout:
-    def __init__(self, payload: bytes = b"READY\n", gate: "threading.Event | None" = None):
-        self._payload = payload
+    def __init__(
+        self,
+        ready_payload: bytes = b"READY\n",
+        ack_payload: bytes = b"ACK\n",
+        gate: "threading.Event | None" = None,
+    ):
+        self._lines = [ready_payload, ack_payload]
         self._gate = gate
         self.closed = False
 
     def readline(self) -> bytes:
-        if self._gate is not None:
+        if self._gate is not None and len(self._lines) == 2:
             self._gate.wait(timeout=5)
-        return self._payload
+        return self._lines.pop(0) if self._lines else b""
 
     def close(self) -> None:
         self.closed = True
@@ -1424,13 +1429,16 @@ class _FakeStandbyProc:
     def __init__(
         self,
         *,
+        pid: int = 4242,
         ready_payload: bytes = b"READY\n",
+        ack_payload: bytes = b"ACK\n",
         gate: "threading.Event | None" = None,
         returncode: "int | None" = None,
         fail_write: bool = False,
     ):
+        self.pid = pid
         self.stdin = _FakePipe(fail_write=fail_write)
-        self.stdout = _FakeStdout(ready_payload, gate=gate)
+        self.stdout = _FakeStdout(ready_payload, ack_payload, gate=gate)
         self.returncode = returncode
 
     def poll(self):
@@ -1583,9 +1591,62 @@ def test_standby_entrypoint_dispatches_received_directory(tmp_path, monkeypatch)
     monkeypatch.setattr(runtime.sys, "stdin", SimpleNamespace(buffer=io.BytesIO((str(job_dir) + "\n").encode())))
 
     runtime._standby()
-    assert out.getvalue() == b"READY\n"
+    assert out.getvalue() == b"READY\nACK\n"
     assert detached == [True]
     assert ran == [job_dir]
+
+
+def test_standby_worker_falls_back_on_pid_start_mismatch(tmp_path, monkeypatch, request_data):
+    """If the standby PID's start time changed (e.g. OOM + PID reuse while paused), handoff
+    must refuse the standby and fall back to cold worker spawn."""
+    proc_starts = {4242: "orig-start"}
+    monkeypatch.setattr(runtime, "_process_start", lambda pid: proc_starts.get(pid, "host-start"))
+    standby_plan = [_FakeStandbyProc(pid=4242), _FakeStandbyProc(pid=4243)]
+    cold_calls = []
+
+    def popen(args, **kwargs):
+        if args[-1] == "standby":
+            return standby_plan.pop(0)
+        cold_calls.append((args, kwargs))
+        return None
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", popen)
+    pool = runtime._StandbyWorker()
+    pool.start()
+    try:
+        _wait_until(lambda: pool._ready)
+        assert pool._proc_start == "orig-start"
+
+        # Simulate PID reuse / dead process identity change before the next turn arrives.
+        proc_starts[4242] = "different-start"
+        runtime._start(tmp_path, request_data, standby=pool)
+        assert len(cold_calls) == 1, "stale/reused PID must fall back to cold worker spawn"
+    finally:
+        pool.close()
+
+
+def test_standby_worker_falls_back_when_ack_is_missing(tmp_path, monkeypatch, request_data):
+    """If the standby exits before acknowledging ownership, handoff returns False so _start
+    falls back immediately instead of leaving status.json stuck in 'starting'."""
+    monkeypatch.setattr(runtime, "_process_start", lambda pid: "start")
+    standby_plan = [_FakeStandbyProc(ack_payload=b""), _FakeStandbyProc()]
+    cold_calls = []
+
+    def popen(args, **kwargs):
+        if args[-1] == "standby":
+            return standby_plan.pop(0)
+        cold_calls.append((args, kwargs))
+        return None
+
+    monkeypatch.setattr(runtime.subprocess, "Popen", popen)
+    pool = runtime._StandbyWorker()
+    pool.start()
+    try:
+        _wait_until(lambda: pool._ready)
+        runtime._start(tmp_path, request_data, standby=pool)
+        assert len(cold_calls) == 1, "missing ACK must trigger cold worker fallback"
+    finally:
+        pool.close()
 
 
 def test_server_closes_standby_pool_on_server_close(tmp_path, monkeypatch):
